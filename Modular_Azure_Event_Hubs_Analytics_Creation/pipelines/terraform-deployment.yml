@@ -1,0 +1,304 @@
+# Azure Event Hubs + Analytics (Modular) - Terraform Deployment
+
+# Trigger deployment only when changes reach main.
+trigger:
+  branches:
+    include:
+      - main
+
+# PR validation is handled by the separate PR Validation pipeline.
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vg-eventhub-analytics-dev
+
+  - name: serviceConnection
+    value: "sc-terraform-azure-dev"
+
+  - name: terraformVersion
+    value: "1.17.2"
+
+  - name: workingDirectory
+    value: "$(System.DefaultWorkingDirectory)/environments/dev"
+
+stages:
+  # ==========================================================
+  # STAGE 1: GENERATE AND VALIDATE TERRAFORM PLAN
+  # ==========================================================
+
+  - stage: Plan
+    displayName: "Terraform Plan"
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+    jobs:
+      - job: TerraformPlan
+        displayName: "Generate Infrastructure Plan"
+
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: "Generate and Validate Terraform Plan"
+            inputs:
+              azureSubscription: "$(serviceConnection)"
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: "$(workingDirectory)"
+
+              inlineScript: |
+                set -euo pipefail
+
+                echo "Checking Azure authentication..."
+                az account show --output table
+
+                echo "Verifying Azure subscription..."
+
+                AZURE_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                EXPECTED_SUBSCRIPTION_ID="$(subscription_id)"
+
+                if [ "$AZURE_SUBSCRIPTION_ID" != "$EXPECTED_SUBSCRIPTION_ID" ]; then
+                  echo "ERROR: Service connection subscription does not match subscription_id."
+                  exit 1
+                fi
+
+                echo "Azure subscription verification successful."
+
+                echo "Configuring Terraform OIDC authentication..."
+
+                export ARM_USE_OIDC=true
+                export ARM_USE_AZUREAD=true
+                export ARM_USE_CLI=false
+
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$EXPECTED_SUBSCRIPTION_ID"
+                export ARM_OIDC_TOKEN="$idToken"
+                export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="$AZURESUBSCRIPTION_SERVICE_CONNECTION_ID"
+
+                echo "Installing Terraform $(terraformVersion)..."
+
+                cd "$(Agent.TempDirectory)"
+
+                curl -fsSLo terraform.zip \
+                  "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+
+                unzip -o terraform.zip -d terraform-bin
+
+                export PATH="$(Agent.TempDirectory)/terraform-bin:$PATH"
+
+                terraform version
+
+                echo "Recording source commit..."
+
+                git -C "$(System.DefaultWorkingDirectory)" rev-parse HEAD \
+                  > "$(Agent.TempDirectory)/source-commit.txt"
+
+                cd "$(workingDirectory)"
+
+                echo "Initializing Terraform backend..."
+
+                terraform init \
+                  -input=false \
+                  -lockfile=readonly
+
+                echo "Validating Terraform configuration..."
+
+                terraform validate
+
+                echo "Generating Terraform execution plan..."
+
+                terraform plan \
+                  -input=false \
+                  -no-color \
+                  -lock-timeout=5m \
+                  -var="subscription_id=$(subscription_id)" \
+                  -out=tfplan
+
+                echo "Generating readable Terraform plan report..."
+
+                terraform show -no-color tfplan \
+                  > "$(Agent.TempDirectory)/tfplan.txt"
+
+                cat "$(Agent.TempDirectory)/tfplan.txt"
+
+                echo "Checking for resource deletions or replacements..."
+
+                terraform show -json tfplan \
+                  > "$(Agent.TempDirectory)/tfplan.json"
+
+                DELETE_COUNT=$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' \
+                  "$(Agent.TempDirectory)/tfplan.json")
+
+                if [ "$DELETE_COUNT" -gt 0 ]; then
+                  echo "ERROR: Destructive changes detected!"
+
+                  jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | .address' \
+                    "$(Agent.TempDirectory)/tfplan.json"
+
+                  echo "Deployment blocked to protect existing infrastructure."
+                  exit 1
+                fi
+
+                echo "No resource deletions or replacements detected."
+
+                echo "Preparing Terraform plan artifacts..."
+
+                mkdir -p "$(Build.ArtifactStagingDirectory)/terraform-plan"
+
+                cp tfplan \
+                  "$(Build.ArtifactStagingDirectory)/terraform-plan/tfplan"
+
+                cp "$(Agent.TempDirectory)/tfplan.txt" \
+                  "$(Build.ArtifactStagingDirectory)/terraform-plan/tfplan.txt"
+
+                cp "$(Agent.TempDirectory)/source-commit.txt" \
+                  "$(Build.ArtifactStagingDirectory)/terraform-plan/source-commit.txt"
+
+                terraform version \
+                  > "$(Build.ArtifactStagingDirectory)/terraform-plan/terraform-version.txt"
+
+                echo "Terraform plan generated successfully."
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Terraform Plan Artifact"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/terraform-plan"
+              artifact: "terraform-plan"
+              publishLocation: "pipeline"
+
+  # ==========================================================
+  # STAGE 2: APPLY THE APPROVED TERRAFORM PLAN
+  # Uses the existing terraform-eventhub-analytics-dev environment.
+  # ==========================================================
+
+  - stage: Apply
+    displayName: "Terraform Apply"
+    dependsOn: Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+    jobs:
+      - deployment: TerraformApply
+        displayName: "Deploy Modular Event Hubs + Analytics Infrastructure"
+
+        environment: terraform-eventhub-analytics-dev
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: "Download Approved Terraform Plan"
+                  inputs:
+                    artifactName: "terraform-plan"
+                    targetPath: "$(Pipeline.Workspace)/terraform-plan"
+
+                - task: AzureCLI@2
+                  displayName: "Apply Approved Terraform Plan"
+                  inputs:
+                    azureSubscription: "$(serviceConnection)"
+                    addSpnToEnvironment: true
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    workingDirectory: "$(workingDirectory)"
+
+                    inlineScript: |
+                      set -euo pipefail
+
+                      echo "Checking Azure authentication..."
+                      az account show --output table
+
+                      echo "Verifying Azure subscription..."
+
+                      AZURE_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                      EXPECTED_SUBSCRIPTION_ID="$(subscription_id)"
+
+                      if [ "$AZURE_SUBSCRIPTION_ID" != "$EXPECTED_SUBSCRIPTION_ID" ]; then
+                        echo "ERROR: Service connection subscription does not match subscription_id."
+                        exit 1
+                      fi
+
+                      echo "Azure subscription verification successful."
+
+                      echo "Configuring Terraform OIDC authentication..."
+
+                      export ARM_USE_OIDC=true
+                      export ARM_USE_AZUREAD=true
+                      export ARM_USE_CLI=false
+
+                      export ARM_CLIENT_ID="$servicePrincipalId"
+                      export ARM_TENANT_ID="$tenantId"
+                      export ARM_SUBSCRIPTION_ID="$EXPECTED_SUBSCRIPTION_ID"
+                      export ARM_OIDC_TOKEN="$idToken"
+                      export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="$AZURESUBSCRIPTION_SERVICE_CONNECTION_ID"
+
+                      echo "Installing Terraform $(terraformVersion)..."
+
+                      cd "$(Agent.TempDirectory)"
+
+                      curl -fsSLo terraform.zip \
+                        "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+
+                      unzip -o terraform.zip -d terraform-bin
+
+                      export PATH="$(Agent.TempDirectory)/terraform-bin:$PATH"
+
+                      echo "Verifying Terraform version..."
+
+                      terraform version | grep -Fx "Terraform v$(terraformVersion)"
+
+                      EXPECTED_TERRAFORM_VERSION="Terraform v$(terraformVersion)"
+
+                      RECORDED_TERRAFORM_VERSION=$(head -n 1 \
+                        "$(Pipeline.Workspace)/terraform-plan/terraform-version.txt")
+
+                      if [ "$RECORDED_TERRAFORM_VERSION" != "$EXPECTED_TERRAFORM_VERSION" ]; then
+                        echo "ERROR: Terraform version mismatch."
+                        exit 1
+                      fi
+
+                      echo "Verifying source commit..."
+
+                      EXPECTED_COMMIT=$(cat \
+                        "$(Pipeline.Workspace)/terraform-plan/source-commit.txt")
+
+                      ACTUAL_COMMIT=$(git -C "$(System.DefaultWorkingDirectory)" rev-parse HEAD)
+
+                      if [ "$EXPECTED_COMMIT" != "$ACTUAL_COMMIT" ]; then
+                        echo "ERROR: Source commit mismatch."
+                        echo "Plan commit: $EXPECTED_COMMIT"
+                        echo "Apply commit: $ACTUAL_COMMIT"
+                        exit 1
+                      fi
+
+                      echo "Source commit verification successful."
+
+                      cd "$(workingDirectory)"
+
+                      echo "Initializing Terraform backend..."
+
+                      terraform init \
+                        -input=false \
+                        -lockfile=readonly
+
+                      PLAN_FILE="$(Pipeline.Workspace)/terraform-plan/tfplan"
+
+                      if [ ! -f "$PLAN_FILE" ]; then
+                        echo "ERROR: Terraform plan artifact not found."
+                        exit 1
+                      fi
+
+                      echo "Applying the previously reviewed Terraform plan..."
+
+                      terraform apply \
+                        -input=false \
+                        -no-color \
+                        -lock-timeout=5m \
+                        "$PLAN_FILE"
+
+                      echo "Modular Azure Event Hubs + Analytics infrastructure deployment completed successfully."

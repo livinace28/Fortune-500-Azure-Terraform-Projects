@@ -1,0 +1,100 @@
+# Azure Event Hubs + Analytics (Modular) - Terraform PR Validation
+
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vg-eventhub-analytics-dev
+
+  - name: serviceConnection
+    value: "sc-terraform-azure-dev"
+
+  - name: terraformVersion
+    value: "1.17.2"
+
+  - name: workingDirectory
+    value: "$(System.DefaultWorkingDirectory)/environments/dev"
+
+steps:
+  - checkout: self
+
+  - task: AzureCLI@2
+    displayName: "Terraform PR Validation"
+    inputs:
+      azureSubscription: "$(serviceConnection)"
+      addSpnToEnvironment: true
+      scriptType: bash
+      scriptLocation: inlineScript
+      workingDirectory: "$(workingDirectory)"
+      inlineScript: |
+        set -euo pipefail
+
+        echo "Checking Azure authentication..."
+        az account show --output table
+
+        echo "Verifying Azure subscription..."
+
+        AZURE_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+        EXPECTED_SUBSCRIPTION_ID="$(subscription_id)"
+
+        if [ "$AZURE_SUBSCRIPTION_ID" != "$EXPECTED_SUBSCRIPTION_ID" ]; then
+          echo "ERROR: Azure subscription does not match the configured subscription_id."
+          exit 1
+        fi
+
+        echo "Azure subscription verification successful."
+
+        echo "Configuring Terraform OIDC authentication..."
+
+        export ARM_USE_OIDC=true
+        export ARM_USE_AZUREAD=true
+        export ARM_USE_CLI=false
+
+        export ARM_CLIENT_ID="$servicePrincipalId"
+        export ARM_TENANT_ID="$tenantId"
+        export ARM_SUBSCRIPTION_ID="$EXPECTED_SUBSCRIPTION_ID"
+        export ARM_OIDC_TOKEN="$idToken"
+        export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="$AZURESUBSCRIPTION_SERVICE_CONNECTION_ID"
+
+        echo "Installing Terraform $(terraformVersion)..."
+
+        cd "$(Agent.TempDirectory)"
+
+        curl -fsSLo terraform.zip \
+          "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+
+        unzip -o terraform.zip -d terraform-bin
+
+        export PATH="$(Agent.TempDirectory)/terraform-bin:$PATH"
+
+        terraform version
+
+        cd "$(System.DefaultWorkingDirectory)"
+
+        echo "Step 1: Checking Terraform formatting..."
+
+        terraform fmt -check -recursive
+
+        cd "$(workingDirectory)"
+
+        echo "Step 2: Initializing Terraform with remote backend..."
+
+        terraform init \
+          -input=false \
+          -lockfile=readonly
+
+        echo "Step 3: Validating Terraform configuration..."
+
+        terraform validate
+
+        echo "Step 4: Generating Terraform plan..."
+
+        terraform plan \
+          -input=false \
+          -no-color \
+          -var="subscription_id=$(subscription_id)"
+
+        echo "Modular Azure Event Hubs + Analytics PR validation completed successfully."
