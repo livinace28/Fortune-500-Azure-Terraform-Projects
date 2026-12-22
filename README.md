@@ -1,4 +1,4 @@
-#Fortune 500 Azure Terraform Projects
+# Fortune 500 Azure Terraform Projects
 Overview
 
 Welcome to the Fortune 500 Azure Terraform Projects repository.
