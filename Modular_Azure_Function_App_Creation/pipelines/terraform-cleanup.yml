@@ -1,0 +1,237 @@
+# Azure Function App (Modular) - Terraform Cleanup
+
+trigger: none
+pr: none
+
+parameters:
+  - name: confirmDestroy
+    displayName: "I confirm that I want to destroy the Modular Azure Function App infrastructure"
+    type: boolean
+    default: false
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vg-function-app-modular-dev
+
+  - name: serviceConnection
+    value: "sc-terraform-azure-dev"
+
+  - name: terraformVersion
+    value: "1.17.2"
+
+  - name: workingDirectory
+    value: "$(System.DefaultWorkingDirectory)/environments/dev"
+
+stages:
+  - stage: Plan
+    displayName: "Terraform Destroy Plan"
+    condition: and(succeeded(), eq('${{ parameters.confirmDestroy }}', 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+    jobs:
+      - job: TerraformDestroyPlan
+        displayName: "Generate Terraform Destroy Plan"
+
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: "Generate Destroy Plan"
+            inputs:
+              azureSubscription: "$(serviceConnection)"
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: "$(workingDirectory)"
+              inlineScript: |
+                set -euo pipefail
+
+                echo "Checking Azure authentication..."
+                az account show --output table
+
+                ACTUAL_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                if [ "$ACTUAL_SUBSCRIPTION_ID" != "$(subscription_id)" ]; then
+                  echo "ERROR: Azure subscription mismatch."
+                  exit 1
+                fi
+
+                echo "Configuring Terraform OIDC authentication..."
+
+                export ARM_USE_OIDC=true
+                export ARM_USE_AZUREAD=true
+                export ARM_USE_CLI=false
+
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$ACTUAL_SUBSCRIPTION_ID"
+                export ARM_OIDC_TOKEN="$idToken"
+                export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="$AZURESUBSCRIPTION_SERVICE_CONNECTION_ID"
+
+                echo "Installing Terraform $(terraformVersion)..."
+
+                cd "$(Agent.TempDirectory)"
+
+                curl -fsSLo terraform.zip \
+                  "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+
+                unzip -o terraform.zip -d terraform-bin
+
+                export PATH="$(Agent.TempDirectory)/terraform-bin:$PATH"
+
+                terraform version
+
+                cd "$(workingDirectory)"
+
+                echo "Recording source commit..."
+
+                git -C "$(System.DefaultWorkingDirectory)" rev-parse HEAD > "$(Build.ArtifactStagingDirectory)/source-commit.txt"
+
+                echo "Initializing Terraform..."
+
+                terraform init \
+                  -input=false \
+                  -lockfile=readonly
+
+                echo "Validating Terraform configuration..."
+
+                terraform validate
+
+                echo "Generating Terraform destroy plan..."
+
+                terraform plan \
+                  -destroy \
+                  -input=false \
+                  -no-color \
+                  -lock-timeout=5m \
+                  -var="subscription_id=$(subscription_id)" \
+                  -out=tfplan
+
+                echo "Creating readable destroy plan..."
+
+                terraform show -no-color tfplan > tfplan.txt
+
+                mkdir -p "$(Build.ArtifactStagingDirectory)/destroy-plan"
+
+                cp tfplan "$(Build.ArtifactStagingDirectory)/destroy-plan/"
+                cp tfplan.txt "$(Build.ArtifactStagingDirectory)/destroy-plan/"
+                cp "$(Build.ArtifactStagingDirectory)/source-commit.txt" "$(Build.ArtifactStagingDirectory)/destroy-plan/"
+
+                terraform version -json | python3 -c 'import json,sys; print(json.load(sys.stdin)["terraform_version"])' > "$(Build.ArtifactStagingDirectory)/destroy-plan/terraform-version.txt"
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Terraform Destroy Plan"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/destroy-plan"
+              artifact: "destroy-plan"
+              publishLocation: "pipeline"
+
+  - stage: Destroy
+    displayName: "Terraform Destroy"
+    dependsOn: Plan
+    condition: and(succeeded(), eq('${{ parameters.confirmDestroy }}', 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+    jobs:
+      - deployment: TerraformDestroy
+        displayName: "Destroy Approved Infrastructure"
+        environment: "terraform-function-app-modular-cleanup"
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - download: current
+                  artifact: destroy-plan
+
+                - task: AzureCLI@2
+                  displayName: "Apply Approved Destroy Plan"
+                  inputs:
+                    azureSubscription: "$(serviceConnection)"
+                    addSpnToEnvironment: true
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    workingDirectory: "$(workingDirectory)"
+                    inlineScript: |
+                      set -euo pipefail
+
+                      echo "Checking Azure authentication..."
+                      az account show --output table
+
+                      ACTUAL_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                      if [ "$ACTUAL_SUBSCRIPTION_ID" != "$(subscription_id)" ]; then
+                        echo "ERROR: Azure subscription mismatch."
+                        exit 1
+                      fi
+
+                      echo "Configuring Terraform OIDC authentication..."
+
+                      export ARM_USE_OIDC=true
+                      export ARM_USE_AZUREAD=true
+                      export ARM_USE_CLI=false
+
+                      export ARM_CLIENT_ID="$servicePrincipalId"
+                      export ARM_TENANT_ID="$tenantId"
+                      export ARM_SUBSCRIPTION_ID="$ACTUAL_SUBSCRIPTION_ID"
+                      export ARM_OIDC_TOKEN="$idToken"
+                      export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="$AZURESUBSCRIPTION_SERVICE_CONNECTION_ID"
+
+                      echo "Installing Terraform $(terraformVersion)..."
+
+                      cd "$(Agent.TempDirectory)"
+
+                      curl -fsSLo terraform.zip \
+                        "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+
+                      unzip -o terraform.zip -d terraform-bin
+
+                      export PATH="$(Agent.TempDirectory)/terraform-bin:$PATH"
+
+                      terraform version
+
+                      cd "$(workingDirectory)"
+
+                      PLAN_DIR="$(Pipeline.Workspace)/destroy-plan"
+
+                      echo "Verifying source commit..."
+
+                      EXPECTED_COMMIT="$(cat "$PLAN_DIR/source-commit.txt")"
+                      ACTUAL_COMMIT="$(git -C "$(System.DefaultWorkingDirectory)" rev-parse HEAD)"
+
+                      if [ "$EXPECTED_COMMIT" != "$ACTUAL_COMMIT" ]; then
+                        echo "ERROR: Source commit does not match the reviewed destroy plan."
+                        exit 1
+                      fi
+
+                      echo "Verifying Terraform version..."
+
+                      EXPECTED_TF_VERSION="$(cat "$PLAN_DIR/terraform-version.txt")"
+                      ACTUAL_TF_VERSION="$(terraform version -json | python3 -c 'import json,sys; print(json.load(sys.stdin)["terraform_version"])')"
+
+                      if [ "$EXPECTED_TF_VERSION" != "$ACTUAL_TF_VERSION" ]; then
+                        echo "ERROR: Terraform version mismatch."
+                        exit 1
+                      fi
+
+                      if [ ! -f "$PLAN_DIR/tfplan" ]; then
+                        echo "ERROR: Terraform destroy plan artifact not found."
+                        exit 1
+                      fi
+
+                      echo "Initializing Terraform..."
+
+                      terraform init \
+                        -input=false \
+                        -lockfile=readonly
+
+                      echo "Applying the exact approved destroy plan..."
+
+                      terraform apply \
+                        -input=false \
+                        -lock-timeout=5m \
+                        "$PLAN_DIR/tfplan"
+
+                      echo "Modular Azure Function App cleanup completed successfully."
