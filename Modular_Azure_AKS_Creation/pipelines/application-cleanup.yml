@@ -1,0 +1,157 @@
+# Azure AKS + C# To-Do App - Application Cleanup
+
+trigger: none
+pr: none
+
+parameters:
+  - name: confirmCleanup
+    displayName: "I confirm removal of the complete To-Do application deployment from AKS"
+    type: boolean
+    default: false
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vg-aks-creation-dev
+
+  - name: serviceConnection
+    value: "sc-terraform-azure-dev"
+
+  - name: resourceGroupName
+    value: "rg-aks-todo-dev"
+
+  - name: aksClusterName
+    value: "aks-todo-dev"
+
+  - name: namespace
+    value: "default"
+
+stages:
+  # --------------------------------------------------
+  # Stage 1: Application Cleanup
+  # --------------------------------------------------
+
+  - stage: ApplicationCleanup
+    displayName: "Destroy To-Do Application Deployment"
+
+    condition: and(succeeded(), eq('${{ parameters.confirmCleanup }}', 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+    jobs:
+      - deployment: CleanupTodoApp
+        displayName: "Remove To-Do Application from AKS"
+
+        environment: "aks-todo-app-cleanup"
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: "Destroy To-Do Application Kubernetes Resources"
+                  inputs:
+                    azureSubscription: "$(serviceConnection)"
+                    addSpnToEnvironment: true
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+
+                      echo "Checking Azure authentication..."
+
+                      az account show --output table
+
+                      ACTUAL_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                      if [ "$ACTUAL_SUBSCRIPTION_ID" != "$(subscription_id)" ]; then
+                        echo "ERROR: Azure subscription does not match the variable group."
+                        exit 1
+                      fi
+
+                      echo "Azure subscription verification successful."
+
+                      echo "Verifying AKS cluster..."
+
+                      az aks show \
+                        --resource-group "$(resourceGroupName)" \
+                        --name "$(aksClusterName)" \
+                        --output table
+
+                      echo "Installing kubectl and kubelogin..."
+
+                      az aks install-cli
+
+                      echo "Retrieving AKS credentials..."
+
+                      az aks get-credentials \
+                        --resource-group "$(resourceGroupName)" \
+                        --name "$(aksClusterName)" \
+                        --overwrite-existing
+
+                      echo "Converting kubeconfig for Azure CLI authentication..."
+
+                      kubelogin convert-kubeconfig -l azurecli
+
+                      echo "Checking Kubernetes connectivity..."
+
+                      kubectl get nodes
+
+                      echo "Checking existing To-Do application resources..."
+
+                      kubectl get deployment todo-app \
+                        --namespace "$(namespace)" \
+                        --ignore-not-found
+
+                      kubectl get service todo-app-service \
+                        --namespace "$(namespace)" \
+                        --ignore-not-found
+
+                      kubectl get serviceaccount todo-app-sa \
+                        --namespace "$(namespace)" \
+                        --ignore-not-found
+
+                      echo "Removing To-Do application Deployment..."
+
+                      kubectl delete deployment todo-app \
+                        --namespace "$(namespace)" \
+                        --ignore-not-found=true \
+                        --wait=true
+
+                      echo "Removing To-Do application LoadBalancer Service..."
+
+                      kubectl delete service todo-app-service \
+                        --namespace "$(namespace)" \
+                        --ignore-not-found=true \
+                        --wait=true
+
+                      echo "Removing To-Do application ServiceAccount..."
+
+                      kubectl delete serviceaccount todo-app-sa \
+                        --namespace "$(namespace)" \
+                        --ignore-not-found=true \
+                        --wait=true
+
+                      echo "Verifying application resources are removed..."
+
+                      if kubectl get deployment todo-app \
+                        --namespace "$(namespace)" >/dev/null 2>&1; then
+                        echo "ERROR: To-Do application Deployment still exists."
+                        exit 1
+                      fi
+
+                      if kubectl get service todo-app-service \
+                        --namespace "$(namespace)" >/dev/null 2>&1; then
+                        echo "ERROR: To-Do application Service still exists."
+                        exit 1
+                      fi
+
+                      if kubectl get serviceaccount todo-app-sa \
+                        --namespace "$(namespace)" >/dev/null 2>&1; then
+                        echo "ERROR: To-Do application ServiceAccount still exists."
+                        exit 1
+                      fi
+
+                      echo "To-Do application cleanup completed successfully."
+                      echo "AKS, ACR, Storage Account, Table Storage and other Terraform-managed infrastructure remain intact."

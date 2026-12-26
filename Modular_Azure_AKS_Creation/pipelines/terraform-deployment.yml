@@ -1,0 +1,287 @@
+# Azure AKS + C# To-Do App - Terraform Infrastructure Deployment
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vg-aks-creation-dev
+
+  - name: serviceConnection
+    value: "sc-terraform-azure-dev"
+
+  - name: terraformVersion
+    value: "1.17.2"
+
+  - name: workingDirectory
+    value: "$(System.DefaultWorkingDirectory)/environments/dev"
+
+stages:
+  # --------------------------------------------------
+  # Stage 1: Terraform Plan
+  # --------------------------------------------------
+
+  - stage: Plan
+    displayName: "Terraform Plan"
+
+    jobs:
+      - job: TerraformPlan
+        displayName: "Generate and Review Terraform Plan"
+
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: "Generate Terraform Plan"
+            inputs:
+              azureSubscription: "$(serviceConnection)"
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: "$(workingDirectory)"
+              inlineScript: |
+                set -euo pipefail
+
+                echo "Checking Azure authentication..."
+                az account show --output table
+
+                ACTUAL_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                if [ "$ACTUAL_SUBSCRIPTION_ID" != "$(subscription_id)" ]; then
+                  echo "ERROR: Azure subscription mismatch."
+                  exit 1
+                fi
+
+                echo "Configuring Terraform OIDC authentication..."
+
+                export ARM_USE_OIDC=true
+                export ARM_USE_AZUREAD=true
+                export ARM_USE_CLI=false
+
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$ACTUAL_SUBSCRIPTION_ID"
+                export ARM_OIDC_TOKEN="$idToken"
+                export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="$AZURESUBSCRIPTION_SERVICE_CONNECTION_ID"
+
+                echo "Installing Terraform $(terraformVersion)..."
+
+                cd "$(Agent.TempDirectory)"
+
+                curl -fsSLo terraform.zip \
+                  "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+
+                unzip -o terraform.zip -d terraform-bin
+
+                export PATH="$(Agent.TempDirectory)/terraform-bin:$PATH"
+
+                terraform version
+
+                cd "$(workingDirectory)"
+
+                mkdir -p "$(Build.ArtifactStagingDirectory)/terraform-plan"
+
+                echo "Recording source commit..."
+
+                git -C "$(System.DefaultWorkingDirectory)" rev-parse HEAD \
+                  > "$(Build.ArtifactStagingDirectory)/terraform-plan/source-commit.txt"
+
+                echo "Initializing Terraform..."
+
+                terraform init \
+                  -input=false \
+                  -lockfile=readonly
+
+                echo "Validating Terraform configuration..."
+
+                terraform validate
+
+                echo "Generating Terraform plan..."
+
+                terraform plan \
+                  -input=false \
+                  -no-color \
+                  -lock-timeout=5m \
+                  -var="subscription_id=$(subscription_id)" \
+                  -out=tfplan
+
+                echo "Checking for destructive changes..."
+
+                terraform show -json tfplan > tfplan.json
+
+                python3 - <<'PY'
+                import json
+                import sys
+
+                with open("tfplan.json", encoding="utf-8") as f:
+                    plan = json.load(f)
+
+                destructive = []
+
+                for change in plan.get("resource_changes", []):
+                    actions = change.get("change", {}).get("actions", [])
+
+                    if "delete" in actions:
+                        destructive.append({
+                            "address": change.get("address"),
+                            "actions": actions
+                        })
+
+                if destructive:
+                    print("ERROR: Destructive changes detected:")
+
+                    for item in destructive:
+                        print(f"{item['address']}: {item['actions']}")
+
+                    sys.exit(1)
+
+                print("No destructive changes detected.")
+                PY
+
+                echo "Creating readable Terraform plan..."
+
+                terraform show -no-color tfplan \
+                  > "$(Build.ArtifactStagingDirectory)/terraform-plan/tfplan.txt"
+
+                cp tfplan "$(Build.ArtifactStagingDirectory)/terraform-plan/"
+
+                echo "Recording Terraform version..."
+
+                terraform version -json | python3 -c \
+                  'import json,sys; print(json.load(sys.stdin)["terraform_version"])' \
+                  > "$(Build.ArtifactStagingDirectory)/terraform-plan/terraform-version.txt"
+
+                echo "Terraform plan generation completed."
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Terraform Plan Artifact"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/terraform-plan"
+              artifact: "terraform-plan"
+              publishLocation: "pipeline"
+
+  # --------------------------------------------------
+  # Stage 2: Terraform Apply
+  # --------------------------------------------------
+
+  - stage: Apply
+    displayName: "Terraform Apply"
+    dependsOn: Plan
+    condition: succeeded()
+
+    jobs:
+      - deployment: TerraformApply
+        displayName: "Apply Approved Terraform Plan"
+
+        environment: "terraform-aks-creation-dev"
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - download: current
+                  artifact: terraform-plan
+
+                - task: AzureCLI@2
+                  displayName: "Apply Approved Terraform Plan"
+                  inputs:
+                    azureSubscription: "$(serviceConnection)"
+                    addSpnToEnvironment: true
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    workingDirectory: "$(workingDirectory)"
+                    inlineScript: |
+                      set -euo pipefail
+
+                      echo "Checking Azure authentication..."
+                      az account show --output table
+
+                      ACTUAL_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                      if [ "$ACTUAL_SUBSCRIPTION_ID" != "$(subscription_id)" ]; then
+                        echo "ERROR: Azure subscription mismatch."
+                        exit 1
+                      fi
+
+                      echo "Configuring Terraform OIDC authentication..."
+
+                      export ARM_USE_OIDC=true
+                      export ARM_USE_AZUREAD=true
+                      export ARM_USE_CLI=false
+
+                      export ARM_CLIENT_ID="$servicePrincipalId"
+                      export ARM_TENANT_ID="$tenantId"
+                      export ARM_SUBSCRIPTION_ID="$ACTUAL_SUBSCRIPTION_ID"
+                      export ARM_OIDC_TOKEN="$idToken"
+                      export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="$AZURESUBSCRIPTION_SERVICE_CONNECTION_ID"
+
+                      echo "Installing Terraform $(terraformVersion)..."
+
+                      cd "$(Agent.TempDirectory)"
+
+                      curl -fsSLo terraform.zip \
+                        "https://releases.hashicorp.com/terraform/$(terraformVersion)/terraform_$(terraformVersion)_linux_amd64.zip"
+
+                      unzip -o terraform.zip -d terraform-bin
+
+                      export PATH="$(Agent.TempDirectory)/terraform-bin:$PATH"
+
+                      terraform version
+
+                      cd "$(workingDirectory)"
+
+                      PLAN_DIR="$(Pipeline.Workspace)/terraform-plan"
+
+                      echo "Verifying source commit..."
+
+                      EXPECTED_COMMIT="$(cat "$PLAN_DIR/source-commit.txt")"
+                      ACTUAL_COMMIT="$(git -C "$(System.DefaultWorkingDirectory)" rev-parse HEAD)"
+
+                      if [ "$EXPECTED_COMMIT" != "$ACTUAL_COMMIT" ]; then
+                        echo "ERROR: Source commit does not match the reviewed plan."
+                        exit 1
+                      fi
+
+                      echo "Source commit verification successful."
+
+                      echo "Verifying Terraform version..."
+
+                      EXPECTED_TF_VERSION="$(cat "$PLAN_DIR/terraform-version.txt")"
+
+                      ACTUAL_TF_VERSION="$(terraform version -json | python3 -c \
+                        'import json,sys; print(json.load(sys.stdin)["terraform_version"])')"
+
+                      if [ "$EXPECTED_TF_VERSION" != "$ACTUAL_TF_VERSION" ]; then
+                        echo "ERROR: Terraform version mismatch."
+                        exit 1
+                      fi
+
+                      echo "Terraform version verification successful."
+
+                      echo "Initializing Terraform..."
+
+                      terraform init \
+                        -input=false \
+                        -lockfile=readonly
+
+                      if [ ! -f "$PLAN_DIR/tfplan" ]; then
+                        echo "ERROR: Terraform plan artifact not found."
+                        exit 1
+                      fi
+
+                      echo "Applying the exact approved Terraform plan..."
+
+                      terraform apply \
+                        -input=false \
+                        -lock-timeout=5m \
+                        "$PLAN_DIR/tfplan"
+
+                      echo "AKS infrastructure deployment completed successfully."

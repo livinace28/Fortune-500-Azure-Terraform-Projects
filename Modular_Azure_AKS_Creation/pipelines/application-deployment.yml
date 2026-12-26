@@ -1,0 +1,335 @@
+# Azure AKS + C# To-Do App - Application Deployment
+
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vg-aks-creation-dev
+
+  - name: serviceConnection
+    value: "sc-terraform-azure-dev"
+
+  - name: resourceGroupName
+    value: "rg-aks-todo-dev"
+
+  - name: aksName
+    value: "aks-todo-dev"
+
+  - name: acrName
+    value: "xxxacrunq111"
+
+  - name: managedIdentityName
+    value: "id-aks-todo-dev"
+
+  - name: storageAccountName
+    value: "xxxaksstracc111"
+
+  - name: kubernetesNamespace
+    value: "default"
+
+stages:
+  # --------------------------------------------------
+  # Stage 1: Build and Deploy Application
+  # --------------------------------------------------
+
+  - stage: ApplicationDeploy
+    displayName: "Build and Deploy To-Do Application"
+
+    jobs:
+      - deployment: DeployTodoApp
+        displayName: "Build Image and Deploy to AKS"
+
+        environment: "aks-todo-app-deployment"
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: "Build, Push and Deploy To-Do App"
+                  inputs:
+                    azureSubscription: "$(serviceConnection)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    workingDirectory: "$(System.DefaultWorkingDirectory)"
+                    inlineScript: |
+                      set -euo pipefail
+
+                      echo "Checking Azure authentication..."
+
+                      az account show --output table
+
+                      ACTUAL_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                      if [ "$ACTUAL_SUBSCRIPTION_ID" != "$(subscription_id)" ]; then
+                        echo "ERROR: Azure subscription mismatch."
+                        exit 1
+                      fi
+
+                      echo "Azure subscription verification successful."
+
+                      # --------------------------------------------------
+                      # Step 1: Define application image tag
+                      # --------------------------------------------------
+
+                      IMAGE_TAG="$(Build.SourceVersion)"
+
+                      echo "Application image tag: $IMAGE_TAG"
+
+                      # --------------------------------------------------
+                      # Step 2: Retrieve ACR login server
+                      # --------------------------------------------------
+
+                      echo "Retrieving Azure Container Registry details..."
+
+                      ACR_LOGIN_SERVER="$(az acr show \
+                        --name "$(acrName)" \
+                        --resource-group "$(resourceGroupName)" \
+                        --query loginServer \
+                        --output tsv)"
+
+                      if [ -z "$ACR_LOGIN_SERVER" ]; then
+                        echo "ERROR: Unable to retrieve ACR login server."
+                        exit 1
+                      fi
+
+                      echo "ACR login server: $ACR_LOGIN_SERVER"
+
+                      # --------------------------------------------------
+                      # Step 3: Build and push Docker image
+                      # --------------------------------------------------
+
+                      echo "Building and pushing To-Do application image..."
+
+                      az acr build \
+                        --registry "$(acrName)" \
+                        --image "todoapp:${IMAGE_TAG}" \
+                        "$(System.DefaultWorkingDirectory)/application/TodoApp"
+
+                      echo "Docker image successfully pushed to ACR."
+
+                      # --------------------------------------------------
+                      # Step 4: Retrieve Managed Identity client ID
+                      # --------------------------------------------------
+
+                      echo "Retrieving User Assigned Managed Identity..."
+
+                      MANAGED_IDENTITY_CLIENT_ID="$(az identity show \
+                        --name "$(managedIdentityName)" \
+                        --resource-group "$(resourceGroupName)" \
+                        --query clientId \
+                        --output tsv)"
+
+                      if [ -z "$MANAGED_IDENTITY_CLIENT_ID" ]; then
+                        echo "ERROR: Unable to retrieve Managed Identity client ID."
+                        exit 1
+                      fi
+
+                      echo "Managed Identity client ID retrieved successfully."
+
+                      # --------------------------------------------------
+                      # Step 5: Install kubectl and kubelogin
+                      # --------------------------------------------------
+
+                      echo "Installing Kubernetes CLI tools..."
+
+                      az aks install-cli
+
+                      # --------------------------------------------------
+                      # Step 6: Connect to AKS
+                      # --------------------------------------------------
+
+                      echo "Retrieving AKS credentials..."
+
+                      az aks get-credentials \
+                        --resource-group "$(resourceGroupName)" \
+                        --name "$(aksName)" \
+                        --overwrite-existing
+
+                      echo "Configuring kubelogin Azure CLI authentication..."
+
+                      kubelogin convert-kubeconfig -l azurecli
+
+                      echo "Checking Kubernetes connectivity..."
+
+                      kubectl get nodes
+
+                      # --------------------------------------------------
+                      # Step 7: Configure Kubernetes manifests
+                      # --------------------------------------------------
+
+                      echo "Preparing Kubernetes manifests..."
+
+                      SERVICE_ACCOUNT_FILE="kubernetes/service-account.yaml"
+                      DEPLOYMENT_FILE="kubernetes/deployment.yaml"
+                      SERVICE_FILE="kubernetes/service.yaml"
+
+                      if [ ! -f "$SERVICE_ACCOUNT_FILE" ]; then
+                        echo "ERROR: ServiceAccount manifest not found."
+                        exit 1
+                      fi
+
+                      if [ ! -f "$DEPLOYMENT_FILE" ]; then
+                        echo "ERROR: Deployment manifest not found."
+                        exit 1
+                      fi
+
+                      if [ ! -f "$SERVICE_FILE" ]; then
+                        echo "ERROR: Service manifest not found."
+                        exit 1
+                      fi
+
+                      sed -i \
+                        "s|REPLACE_WITH_MANAGED_IDENTITY_CLIENT_ID|${MANAGED_IDENTITY_CLIENT_ID}|g" \
+                        "$SERVICE_ACCOUNT_FILE"
+
+                      sed -i \
+                        "s|REPLACE_WITH_ACR_LOGIN_SERVER/todoapp:latest|${ACR_LOGIN_SERVER}/todoapp:${IMAGE_TAG}|g" \
+                        "$DEPLOYMENT_FILE"
+
+                      echo "Kubernetes manifests configured successfully."
+
+                      # --------------------------------------------------
+                      # Step 8: Deploy ServiceAccount
+                      # --------------------------------------------------
+
+                      echo "Deploying Kubernetes ServiceAccount..."
+
+                      kubectl apply \
+                        --namespace "$(kubernetesNamespace)" \
+                        -f "$SERVICE_ACCOUNT_FILE"
+
+                      # --------------------------------------------------
+                      # Step 9: Deploy application
+                      # --------------------------------------------------
+
+                      echo "Deploying To-Do application..."
+
+                      kubectl apply \
+                        --namespace "$(kubernetesNamespace)" \
+                        -f "$DEPLOYMENT_FILE"
+
+                      # --------------------------------------------------
+                      # Step 10: Deploy LoadBalancer service
+                      # --------------------------------------------------
+
+                      echo "Deploying public LoadBalancer service..."
+
+                      kubectl apply \
+                        --namespace "$(kubernetesNamespace)" \
+                        -f "$SERVICE_FILE"
+
+                      # --------------------------------------------------
+                      # Step 11: Verify application rollout
+                      # --------------------------------------------------
+
+                      echo "Waiting for application deployment rollout..."
+
+                      kubectl rollout status deployment/todo-app \
+                        --namespace "$(kubernetesNamespace)" \
+                        --timeout=300s
+
+                      echo "Application rollout completed successfully."
+
+                      # --------------------------------------------------
+                      # Step 12: Display Kubernetes resources
+                      # --------------------------------------------------
+
+                      echo "Checking application pods..."
+
+                      kubectl get pods \
+                        --namespace "$(kubernetesNamespace)" \
+                        -l app=todo-app
+
+                      echo "Checking application deployment..."
+
+                      kubectl get deployment todo-app \
+                        --namespace "$(kubernetesNamespace)"
+
+                      echo "Checking LoadBalancer service..."
+
+                      kubectl get service todo-app-service \
+                        --namespace "$(kubernetesNamespace)"
+
+                      # --------------------------------------------------
+                      # Step 13: Retrieve public IP
+                      # --------------------------------------------------
+
+                      echo "Waiting for LoadBalancer public IP..."
+
+                      PUBLIC_IP=""
+
+                      for attempt in $(seq 1 30); do
+
+                        PUBLIC_IP="$(kubectl get service todo-app-service \
+                          --namespace "$(kubernetesNamespace)" \
+                          --output jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+
+                        if [ -n "$PUBLIC_IP" ]; then
+                          break
+                        fi
+
+                        echo "Public IP not assigned yet. Attempt $attempt/30."
+
+                        sleep 10
+                      done
+
+                      if [ -z "$PUBLIC_IP" ]; then
+                        echo "ERROR: LoadBalancer public IP was not assigned."
+
+                        kubectl describe service todo-app-service \
+                          --namespace "$(kubernetesNamespace)"
+
+                        exit 1
+                      fi
+
+                      echo "Application public IP: $PUBLIC_IP"
+
+                      # --------------------------------------------------
+                      # Step 14: Verify application health endpoint
+                      # --------------------------------------------------
+
+                      echo "Checking application health endpoint..."
+
+                      HEALTH_CHECK_SUCCESS=false
+
+                      for attempt in $(seq 1 15); do
+
+                        if curl --fail --silent --show-error \
+                          "http://${PUBLIC_IP}/health"; then
+
+                          HEALTH_CHECK_SUCCESS=true
+                          break
+                        fi
+
+                        echo "Application not responding yet. Attempt $attempt/15."
+
+                        sleep 10
+                      done
+
+                      if [ "$HEALTH_CHECK_SUCCESS" != "true" ]; then
+                        echo "ERROR: Application health check failed."
+
+                        kubectl logs deployment/todo-app \
+                          --namespace "$(kubernetesNamespace)" \
+                          --tail=100
+
+                        exit 1
+                      fi
+
+                      echo ""
+                      echo "Application health check passed."
+
+                      echo "------------------------------------------"
+                      echo "To-Do Application Deployment Successful"
+                      echo "------------------------------------------"
+                      echo "Image: ${ACR_LOGIN_SERVER}/todoapp:${IMAGE_TAG}"
+                      echo "AKS Cluster: $(aksName)"
+                      echo "Public URL: http://${PUBLIC_IP}"
+                      echo "Health URL: http://${PUBLIC_IP}/health"
+                      echo "------------------------------------------"
