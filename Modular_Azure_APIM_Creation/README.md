@@ -538,7 +538,7 @@ Terraform state is stored in Azure Storage using the AzureRM backend.
 |---|---|
 | Backend Type | AzureRM |
 | State Resource Group | `rg-terraform-state-dev` |
-| Storage Account | `yjbstorageaccount` |
+| Storage Account | `xxxstorageaccount` |
 | Container | `tfstate` |
 | State Key | `modular-azure-apim-creation-dev.tfstate` |
 | Authentication | OIDC |
@@ -550,7 +550,7 @@ The backend uses:
 terraform {
   backend "azurerm" {
     resource_group_name  = "rg-terraform-state-dev"
-    storage_account_name = "yjbstorageaccount"
+    storage_account_name = "xxxstorageaccount"
     container_name       = "tfstate"
     key                  = "modular-azure-apim-creation-dev.tfstate"
 
