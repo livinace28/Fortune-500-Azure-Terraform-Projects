@@ -226,7 +226,7 @@ The App Service infrastructure is provisioned and running.
 
 No custom .NET application package has been deployed as part of this infrastructure project.
 
-When accessing the App Service directly, Azure displays its default landing page:
+When accessing the App Service directly, Azure displays its default landing page :
 
 ```text
 Your web app is running and waiting for your content.
